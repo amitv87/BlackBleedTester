@@ -1,0 +1,318 @@
+<!doctype html>
+<!-- vy_call_web -- the browser end of a vy_call audio call (guests/vy_call): WebRTC with the browser's own
+     RTCPeerConnection, signaled over an ntfy pub/sub topic (the public ntfy.sh, or tools/ntfy_stub.js on the LAN).
+
+     Both ends type the same room code. It derives (HKDF-SHA256, salt "vy-call/1") the topic -- "vycall-" + 32 hex of
+     info "topic" -- and an AES-128-GCM key (info "key"); every message is sealed: base64(12-byte nonce | ciphertext |
+     16-byte tag), additional data "vy-call/1". The relay sees ciphertext only and cannot swap the DTLS fingerprints in
+     the descriptions, so the media is end to end. Messages (JSON, then sealed): {v:1, kind: "offer"|"answer"|"bye",
+     from, name, call, sdp}. Non-trickle: each description carries its candidates.
+
+     The relay keeps messages for hours and sends some again: on joining, the last 30 s (a call made just before); on
+     coming back from a lost connection, every message from the second of the last one (ntfy.sh resumes by the second,
+     and ignores Last-Event-ID, so the browser's own retry would replay 30 s: this page resumes by itself). So each
+     message id is taken once; what was sent before the stream opened (the relay's clock: its "open" event) is history,
+     taken quietly: an offer from it older than STALE_S is a call that is over, and so is one whose call has ended (a
+     bye seen); an offer rings only after RING_DELAY_MS, so a replay's bye right behind it cancels it without a word
+     (a call over before the page joined never shows; "Missed call" is for one that rang, or whose bye came live). The
+     tab keeps its own id over a reload (sessionStorage), so its earlier messages stay its own.
+
+     The microphone needs a secure context: open this page from https or http://localhost (tools/vy_call_web/serve.js).
+     Opened as a file (file://) it says so at the top: from there calls were seen not to connect (2026-12-03: the
+     signaling worked, the connection timed out; the same page over http://localhost connected).
+     URL parameters (all optional): room, name, server (default https://ntfy.sh), stun (default
+     stun:stun.l.google.com:19302), turn=turn:host:port with tu=<user> and tp=<password> (a TURN relay), relay=1 (only
+     through that relay), auto=call|answer, tone=<Hz> (a test tone instead of the microphone),
+     report=<url> (a JSON measurement of what is heard, taken measure=<s> into the call -- 4 by default; with what the page rang for and the
+     messages it took). -->
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vy call</title>
+<style>
+  body { font: 15px/1.4 -apple-system, system-ui, sans-serif; margin: 0; background: #0f1218; color: #e6e9ef; }
+  main { max-width: 420px; margin: 0 auto; padding: 20px; }
+  h1 { font-size: 20px; margin: 0 0 14px; }
+  label { display: block; font-size: 12px; color: #9aa3b2; margin-top: 10px; }
+  input { width: 100%; box-sizing: border-box; padding: 9px 10px; border-radius: 8px; border: 1px solid #2b3240;
+          background: #171b23; color: inherit; font-size: 15px; }
+  .row { display: flex; gap: 8px; margin-top: 14px; }
+  button { flex: 1; padding: 11px; border: 0; border-radius: 10px; font-size: 15px; color: #fff; background: #3a6df0; }
+  button.red { background: #d9483b; } button.grey { background: #3a4252; }
+  button:disabled { opacity: .4; }
+  #status { margin-top: 16px; padding: 10px; border-radius: 8px; background: #171b23; min-height: 20px; }
+  #warn { margin: 0 0 12px; padding: 10px; border-radius: 8px; background: #3a1d1d; color: #ffb4a8; font-size: 13px; }
+  #meter { height: 6px; background: #171b23; border-radius: 3px; margin-top: 10px; overflow: hidden; }
+  #meter div { height: 100%; width: 0; background: #3ccf7a; transition: width .1s; }
+  #log { margin-top: 12px; font: 11px/1.35 ui-monospace, monospace; color: #8a93a3; white-space: pre-wrap; max-height: 220px; overflow: auto; }
+</style>
+<main>
+  <h1>vy call</h1>
+  <div id="warn" hidden></div>
+  <label>Room code (the same on both ends)</label><input id="room" placeholder="e.g. purple-tiger-42">
+  <label>Your name</label><input id="name" placeholder="Browser">
+  <label>Signaling server</label><input id="server">
+  <div class="row"><button id="join">Join</button></div>
+  <div class="row"><button id="call" disabled>Call</button><button id="answer" class="grey" disabled>Answer</button>
+       <button id="hang" class="red" disabled>Hang up</button></div>
+  <div id="status">Not joined.</div>
+  <div id="meter"><div></div></div>
+  <audio id="au" autoplay></audio>
+  <div id="log"></div>
+</main>
+<script>
+'use strict';
+const Q = new URLSearchParams(location.search);
+const $ = (id) => document.getElementById(id);
+const enc = new TextEncoder(), dec = new TextDecoder();
+const SALT = enc.encode('vy-call/1'), AAD = enc.encode('vy-call/1');
+const ME = (() => {                                  // this tab's id, kept over a reload: its own old messages stay its own
+  try { const v = sessionStorage.getItem('vy_call_me'); if (v) return v; } catch (e) {}
+  const v = [...crypto.getRandomValues(new Uint8Array(4))].map(b => b.toString(16).padStart(2, '0')).join('');
+  try { sessionStorage.setItem('vy_call_me', v); } catch (e) {}
+  return v;
+})();
+let key = null, topic = null, es = null, pc = null, callId = null, pendingOffer = null, localStream = null;
+let reported = false;
+/* what the relay sends again (see the top) */
+const STALE_S = 20, RING_DELAY_MS = 300;
+const seenIds = [], ended = new Set(), rang = [], took = [], missed = [];
+let openTime = 0, lastId = null, inOrder = Promise.resolve(), ringTimer = null, ringing = false;
+
+function log(m) { const l = $('log'); l.textContent = (new Date().toISOString().slice(11, 19)) + ' ' + m + '\n' + l.textContent; console.log(m); }
+function status(m) { $('status').textContent = m; }
+const b64 = (u8) => btoa(String.fromCharCode(...u8));
+const unb64 = (s) => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const hex = (u8) => [...u8].map(b => b.toString(16).padStart(2, '0')).join('');
+
+async function derive(room) {
+  const ikm = await crypto.subtle.importKey('raw', enc.encode(room), 'HKDF', false, ['deriveBits', 'deriveKey']);
+  const t = new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: SALT, info: enc.encode('topic') }, ikm, 128));
+  const k = await crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: SALT, info: enc.encode('key') }, ikm,
+                                          { name: 'AES-GCM', length: 128 }, false, ['encrypt', 'decrypt']);
+  return { topic: 'vycall-' + hex(t), key: k };
+}
+async function seal(obj) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: AAD }, key, enc.encode(JSON.stringify(obj))));
+  const out = new Uint8Array(12 + ct.length); out.set(iv); out.set(ct, 12);
+  return b64(out);
+}
+async function unseal(s) {
+  try {
+    const u = unb64(s.trim());
+    if (u.length < 28) return null;
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: u.slice(0, 12), additionalData: AAD }, key, u.slice(12));
+    return JSON.parse(dec.decode(pt));
+  } catch (e) { return null; }
+}
+async function publish(obj) {
+  obj.v = 1; obj.from = ME; obj.name = $('name').value || 'Browser';
+  const body = await seal(obj);
+  const r = await fetch($('server').value.replace(/\/$/, '') + '/' + topic, { method: 'POST', body });
+  log(`sent ${obj.kind} (${body.length} B sealed) -> ${r.status}`);
+}
+
+/* the description, trimmed for the relay (4 KB a message): no header extensions or feedback the other end ignores,
+   and only UDP candidates with an address (IPv4 and IPv6: vy_os takes IPv6 too; no mDNS names, no TCP) */
+function compact(sdp) {
+  return sdp.split(/\r\n/).filter(l => !l.startsWith('a=extmap') && !l.startsWith('a=rtcp-fb') && !l.startsWith('a=ssrc-group') &&
+    !(l.startsWith('a=candidate:') && (/ tcp /i.test(l) || /\.local /.test(l)))).join('\r\n');
+}
+async function gathered(p) {
+  await new Promise(res => {
+    if (p.iceGatheringState === 'complete') return res();
+    p.addEventListener('icegatheringstatechange', () => p.iceGatheringState === 'complete' && res());
+    setTimeout(res, 3000);
+  });
+}
+async function source() {
+  const tone = parseFloat(Q.get('tone') || '0');
+  if (tone > 0) {                                   // a test tone instead of the microphone
+    const ac = new AudioContext(); await ac.resume();
+    const o = ac.createOscillator(); o.frequency.value = tone;
+    const g = ac.createGain(); g.gain.value = 0.316;
+    const d = ac.createMediaStreamDestination(); o.connect(g).connect(d); o.start();
+    g.connect(ac.destination);                      // pulled by the speaker too: a graph feeding only a stream may idle
+    window.vyTone = { ac, o, g, d };                // held: a collected graph stops the stream
+    return d.stream;
+  }
+  return navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+}
+function stunUrl() { return Q.get('stun') || 'stun:stun.l.google.com:19302'; }
+function iceConfig() {
+  const servers = [{ urls: stunUrl() }];
+  if (Q.get('turn')) servers.push({ urls: Q.get('turn'), username: Q.get('tu') || '', credential: Q.get('tp') || '' });
+  return { iceServers: servers, iceTransportPolicy: Q.get('turn') && Q.get('relay') === '1' ? 'relay' : 'all' };
+}
+async function newPc() {
+  pc = new RTCPeerConnection(iceConfig());
+  pc.onconnectionstatechange = () => { log('connection ' + pc.connectionState); if (pc.connectionState === 'connected') { status('In a call.'); measureLater(); } };
+  pc.ontrack = (e) => { $('au').srcObject = e.streams[0] || new MediaStream([e.track]); meter(e.streams[0] || new MediaStream([e.track])); };
+  localStream = localStream || await source();
+  localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+  // G.711 first: what a vy_call without Opus takes
+  const tr = pc.getTransceivers()[0];
+  if (tr && tr.setCodecPreferences && RTCRtpSender.getCapabilities) {
+    // no comfort noise: with it the browser's voice detector may call a steady sound silence and stop sending
+    // (vy_call does not do it either)
+    const cs = RTCRtpSender.getCapabilities('audio').codecs.filter(c => !/\/CN$/i.test(c.mimeType));
+    const pref = cs.filter(c => /PCMU|PCMA/i.test(c.mimeType)).concat(cs.filter(c => !/PCMU|PCMA/i.test(c.mimeType)));
+    try { tr.setCodecPreferences(pref); } catch (e) { log('codec preferences: ' + e); }
+  }
+  $('hang').disabled = false; $('call').disabled = true;
+}
+async function call() {
+  callId = hex(crypto.getRandomValues(new Uint8Array(4)));
+  await newPc();
+  await pc.setLocalDescription(await pc.createOffer());
+  status('Calling...'); await gathered(pc);
+  await publish({ kind: 'offer', call: callId, sdp: compact(pc.localDescription.sdp) });
+}
+async function answer() {
+  const o = pendingOffer; pendingOffer = null; ringing = false; $('answer').disabled = true;
+  if (!o) return;
+  callId = o.call;
+  await newPc();
+  await pc.setRemoteDescription({ type: 'offer', sdp: o.sdp });
+  await pc.setLocalDescription(await pc.createAnswer());
+  status('Answering...'); await gathered(pc);
+  await publish({ kind: 'answer', call: callId, sdp: compact(pc.localDescription.sdp) });
+}
+function hangup(tell) {
+  if (tell && callId) publish({ kind: 'bye', call: callId });
+  if (callId) ended.add(callId);                     // its offer, if the relay sends it again: over
+  if (pc) { pc.close(); pc = null; }
+  callId = null; $('hang').disabled = true; $('call').disabled = !topic; $('answer').disabled = true;
+  status(topic ? 'Joined; waiting.' : 'Not joined.');
+}
+/* mtime: when the relay got it (unix s; 0: not known). One from before this stream opened is history the relay
+   replays: taken quietly -- a call that was over by then (too old, or its bye in the replay too) never shows */
+async function onMessage(m, mtime) {
+  if (!m || m.v !== 1 || m.from === ME) return;
+  const who = m.name || m.from;
+  const past = !!(openTime && mtime && mtime < openTime);
+  if (m.kind === 'offer' && (ended.has(m.call) || (past && mtime + STALE_S < openTime))) {
+    console.log(`vy call: an old call from ${who}, not taken`);
+    return;
+  }
+  took.push(`${m.kind}:${who}:${m.call}`);
+  if (!past) log(`got ${m.kind} from ${who}`);
+  if (m.kind === 'offer' && !pc) {
+    pendingOffer = m; ringing = false; clearTimeout(ringTimer);
+    ringTimer = setTimeout(() => {                   // rings in a moment, unless its bye follows
+      if (pendingOffer !== m) return;
+      if (past) log(`got offer from ${who} (made just before this page joined)`);
+      ringing = true; rang.push(who); $('answer').disabled = false; status(`Incoming call from ${m.name || 'someone'}.`);
+      if (Q.get('auto') === 'answer') answer();
+    }, RING_DELAY_MS);
+  } else if (m.kind === 'answer' && pc && m.call === callId && !pc.remoteDescription) {
+    await pc.setRemoteDescription({ type: 'answer', sdp: m.sdp });
+  } else if (m.kind === 'bye') {
+    ended.add(m.call);
+    if (pendingOffer && pendingOffer.call === m.call) {
+      const shown = ringing || !past;                // over before this page joined: never shown
+      pendingOffer = null; ringing = false; clearTimeout(ringTimer); $('answer').disabled = true;
+      if (shown) { missed.push(who); status(`Missed call from ${m.name || 'someone'}.`); }
+    } else if (m.call === callId) { hangup(false); status('The other end hung up.'); }
+  }
+}
+/* the relay's stream from <since> ("30s" on joining, else the last message id): each message id once, in order */
+function subscribe(since) {
+  if (es) es.close();
+  const t = topic;
+  const s = new EventSource($('server').value.replace(/\/$/, '') + '/' + topic + '/sse?since=' + encodeURIComponent(since));
+  es = s;
+  s.addEventListener('open', (e) => { if (e.data) try { openTime = JSON.parse(e.data).time || 0; } catch (x) {} });   // the relay's, not the browser's own
+  s.onmessage = (e) => {
+    let j; try { j = JSON.parse(e.data); } catch (x) { return; }
+    if (j.event !== undefined && j.event !== 'message') return;
+    if (j.id) {
+      if (seenIds.includes(j.id)) return;                                // sent again
+      seenIds.push(j.id); if (seenIds.length > 64) seenIds.shift(); lastId = j.id;
+    }
+    const mtime = j.time || 0;
+    inOrder = inOrder.then(() => unseal(j.message)).then((m) => onMessage(m, mtime)).catch(() => {});
+  };
+  s.onerror = () => {                                // come back from the last message (the browser's retry: 30 s again)
+    s.close();
+    if (es !== s) return;
+    es = null; log('relay connection lost; retrying');
+    setTimeout(() => { if (topic === t && !es) subscribe(lastId || '30s'); }, 2000);
+  };
+}
+async function join() {
+  const room = $('room').value.trim();
+  if (!room) return status('Type a room code first.');
+  ({ key, topic } = await derive(room));
+  lastId = null; openTime = 0;
+  subscribe('30s');
+  try { localStream = localStream || await source(); } catch (e) { log('microphone: ' + e); }   // asked once, at join
+  log('joined ' + topic); status('Joined; waiting.'); $('call').disabled = false;
+  if (Q.get('auto') === 'call') setTimeout(call, 1500);
+}
+
+/* the level of what is heard, and (report=) a measurement for tests */
+async function meter(stream) {
+  const ac = new AudioContext(); await ac.resume();
+  const an = ac.createAnalyser(); an.fftSize = 2048; ac.createMediaStreamSource(stream).connect(an);
+  const t = new Float32Array(an.fftSize);
+  setInterval(() => { an.getFloatTimeDomainData(t); let e = 0; for (const v of t) e += v * v; $('meter').firstChild.style.width = Math.min(100, Math.sqrt(e / t.length) * 400) + '%'; }, 100);
+}
+const txlog = [];
+setInterval(async () => { if (!pc) return; (await pc.getStats()).forEach(r => { if (r.type === 'outbound-rtp' && r.kind === 'audio') txlog.push(r.packetsSent); }); }, 500);
+function measureLater() {
+  const url = Q.get('report');
+  if (!url || reported) return;
+  reported = true;
+  setTimeout(async () => {
+    const stream = $('au').srcObject;
+    const ac = new AudioContext(); await ac.resume();
+    const an = ac.createAnalyser(); an.fftSize = 8192; ac.createMediaStreamSource(stream).connect(an);
+    const f = new Float32Array(an.frequencyBinCount), t = new Float32Array(an.fftSize);
+    const peaks = []; let rms = 0;
+    const lv = { 600: [], 1000: [] };                 // dB at these (an echo test: the far end's own tone coming back)
+    for (let k = 0; k < 12; k++) {
+      await new Promise(r => setTimeout(r, 250));
+      an.getFloatFrequencyData(f); an.getFloatTimeDomainData(t);
+      for (const hz of [600, 1000]) { const i = Math.round(hz * an.fftSize / ac.sampleRate); lv[hz].push(Math.max(f[i - 1], f[i], f[i + 1])); }
+      let best = -1, bv = -1e9;
+      for (let i = 1; i < f.length; i++) { const hz = i * ac.sampleRate / an.fftSize; if (hz > 150 && hz < 3800 && f[i] > bv) { bv = f[i]; best = hz; } }
+      let e = 0; for (const v of t) e += v * v; rms = Math.max(rms, Math.sqrt(e / t.length)); peaks.push(Math.round(best));
+    }
+    peaks.sort((a, b) => a - b);
+    const med = (a) => { const b = a.slice().sort((x, y) => x - y); return Math.round(b[b.length >> 1] * 10) / 10; };
+    const o = { peak: peaks[peaks.length >> 1], rms, db600: med(lv[600]), db1000: med(lv[1000]),
+                db600max: Math.round(Math.max(...lv[600]) * 10) / 10, db1000max: Math.round(Math.max(...lv[1000]) * 10) / 10 };
+    const st = await pc.getStats();
+    st.forEach(r => {
+      if (r.type === 'inbound-rtp' && r.kind === 'audio') { o.rx = r.packetsReceived; o.lost = r.packetsLost; o.jitter = r.jitter; o.codecId = r.codecId; }
+      if (r.type === 'outbound-rtp' && r.kind === 'audio') o.tx = r.packetsSent;
+      if (r.type === 'transport') { o.srtp = r.srtpCipher; o.tls = r.tlsVersion; o.pairId = r.selectedCandidatePairId; }
+    });
+    if (o.pairId) {                                  // the path: our candidate type / theirs ("relay/host", ...)
+      const p = st.get(o.pairId), l = p && st.get(p.localCandidateId), r = p && st.get(p.remoteCandidateId);
+      if (l && r) { o.pair = `${l.candidateType}/${r.candidateType}`; o.ipv = String(r.address || r.ip || '').includes(':') ? 6 : 4; }
+    }
+    if (o.codecId) { const c = st.get(o.codecId); if (c) o.codec = c.mimeType; }
+    o.gen = window.vyTone ? window.vyTone.ac.state : 'mic';
+    if (Q.get('debug')) { o.local = pc.localDescription.sdp; o.remote = pc.remoteDescription.sdp; o.txlog = txlog; }
+    o.tracks = localStream ? localStream.getAudioTracks().map(t => t.readyState + (t.muted ? '/muted' : '') + (t.enabled ? '' : '/off')) : [];
+    o.trx = pc.getTransceivers().map(t => `${t.mid}:${t.direction}/${t.currentDirection}:${t.sender.track ? t.sender.track.readyState : 'none'}`);
+    o.rang = rang; o.took = took; o.missed = missed; // what it rang for, the messages it took, the missed calls shown
+    log('measured ' + JSON.stringify(o));
+    fetch(url, { method: 'POST', body: JSON.stringify(o) });
+  }, (parseFloat(Q.get('measure')) || 4) * 1000);
+}
+
+$('server').value = Q.get('server') || 'https://ntfy.sh';
+$('room').value = Q.get('room') || '';
+$('name').value = Q.get('name') || '';
+$('join').onclick = join; $('call').onclick = call; $('answer').onclick = answer; $('hang').onclick = () => hangup(true);
+if (location.protocol === 'file:') {                // seen: from a file the signaling worked but no call connected
+  $('warn').textContent = 'This page is open as a file, and calls from here may not connect. Open it over ' +
+    'http://localhost instead: run "node tools/vy_call_web/serve.js" and go to http://localhost:8091/.';
+  $('warn').hidden = false;
+  log('opened from file:// -- calls may not connect; serve it with tools/vy_call_web/serve.js');
+}
+if (Q.get('room') && Q.get('auto')) join();
+</script>
